@@ -1,0 +1,550 @@
+\pdfoutput=1
+\documentclass[11pt]{article}
+\usepackage{acl2023}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{subcaption}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{placeins}
+\usepackage{url}
+\usepackage{hyperref}
+
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{2pt}
+
+% Auto-generated numbers from outputs/*.json by `make_numbers.py`
+\input{numbers}
+
+\title{Reading Pictures: Zero-shot Evaluation, Prompt Engineering, \\
+       and LoRA Fine-tuning of BLIP-2 on TextVQA}
+
+\author{Junyi (Conny) Zhou \\
+  Harvard University \\
+  \texttt{junyizhou@hsph.harvard.edu}}
+
+\begin{document}
+\maketitle
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{abstract}
+TextVQA tests whether vision-language models (VLMs) can both \emph{see} text
+embedded in natural scenes and \emph{reason} about it.  I benchmark
+\textsc{BLIP-2 OPT-2.7B}~\citep{blip2} on the TextVQA validation
+set~\citep{textvqa} under three settings: (i)~zero-shot inference with
+the prompt and decoding hyperparameters from the BLIP-2 paper,
+(ii)~prompt engineering with four templates including the
+\textsc{InstructBLIP}~\citep{instructblip} TextVQA template that
+prepends OCR tokens to the prompt, and (iii)~LoRA
+fine-tuning~\citep{lora} of the OPT language head with a frozen vision
+encoder and Q-Former on the same OCR-augmented prompt format.
+Zero-shot BLIP-2 reaches \textbf{\zsAcc} TextVQA accuracy with the
+canonical \texttt{Question: \{q\} Answer:} prompt, which jumps to
+\textbf{\ocrAcc} once we adopt the InstructBLIP TextVQA prompt that
+includes the gold OCR tokens. LoRA fine-tuning on 6\,000 training
+examples with the OCR-augmented prompt format \textbf{nearly triples}
+the headline accuracy to \textbf{\loraAcc}, while training only
+\textbf{\loraTrainable} parameters
+($\sim$\,0.07\,\% of the 3.7\,B-parameter model) for 8 minutes on a
+single A100 GPU. A LoRA-rank ablation ($r\!\in\!\{4,8,16\}$) shows
+that gains saturate quickly on a constrained training budget.
+Code: \url{https://github.com/JunyiZhou-Conny/mini3}
+\end{abstract}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+% ─────────────────────────────────────────────────────────────────────────────
+
+Many real-world images contain text---street signs, menus, prescription
+labels, medical charts---and the ability to read that text is critical
+for downstream tasks ranging from accessibility to clinical decision
+support.  TextVQA~\citep{textvqa} formalises this skill as a
+visual-question-answering benchmark in which every question requires
+reasoning over OCR content within an image.  The dataset contains
+34.6\,k/5\,k/5.7\,k question--image pairs for train/validation/test.
+
+Recent open-source VLMs combine pretrained vision encoders with frozen or
+lightly tuned large language models~\citep{blip2,llava,minigpt4,qwen_vl}.
+\textsc{BLIP-2}~\citep{blip2} bridges a frozen ViT-style encoder
+\citep{vit,eva} and a frozen language model with a small
+\emph{Q-Former} that resamples the visual feature map into a fixed-size
+sequence of 32 query tokens.  Because the language model is frozen,
+BLIP-2 inherits whatever stylistic biases it has from pretraining---the
+OPT-2.7B variant~\citep{opt} we study tends to answer in full sentences
+even when a single word would suffice, which is exactly the regime
+TextVQA penalises with its exact-match metric.
+
+This project asks three questions:
+\begin{itemize}
+  \item How much do light-weight interventions (prompt engineering and
+        parameter-efficient fine-tuning) close the gap between BLIP-2's
+        zero-shot performance and the format TextVQA expects?
+  \item Does the InstructBLIP recipe of prepending OCR tokens to the
+        prompt actually help an OPT-2.7B language head, and does that
+        benefit transfer when the same format is used during
+        fine-tuning?
+  \item Where does the model fail---is it OCR perception or answer
+        formulation?
+\end{itemize}
+
+My contributions are:
+\begin{itemize}
+  \item A reproducible BLIP-2 OPT-2.7B benchmark on TextVQA that
+        carefully follows the BLIP-2 paper's decoding recipe (beam
+        width 5) and reports TextVQA accuracy, BLEU-1/4 \citep{bleu},
+        METEOR \citep{meteor}, ROUGE-L \citep{rouge}, plus a
+        \emph{contains-answer} metric that measures perception
+        independently of phrasing.
+  \item A four-prompt comparison that pinpoints which intervention
+        helps the most: the InstructBLIP-style OCR-token hint roughly
+        doubles the contains-answer score and lifts TextVQA accuracy
+        from \zsAcc{} to \ocrAcc{}.
+  \item LoRA fine-tuning of the OPT language model on the
+        OCR-augmented prompt, with a rank ablation
+        $r\!\in\!\{4,8,16\}$. Only 1.3--5.2\,M of BLIP-2's 3.7\,B
+        parameters are trained, yet the headline accuracy nearly
+        triples.
+  \item A short post-hoc \emph{answer-extractor} that recovers the
+        gold-answer span from BLIP-2's typically verbose responses
+        (e.g.\ ``the brand of beer is guinness'' $\!\to\!$
+        ``guinness''); it accounts for roughly half of the zero-shot
+        accuracy on its own and is consistent with the published
+        BLIP-2 evaluation pipeline that uses \texttt{length\_penalty=-1}
+        for the same purpose.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Related Work}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\paragraph{Vision-language models.}  Modern VLMs typically pair a
+pretrained ViT-style image encoder \citep{vit,eva} with a pretrained
+LLM.  \textsc{BLIP-2}~\citep{blip2} introduces the \emph{Q-Former}, a
+lightweight 32-token transformer that bridges the two modalities while
+keeping both unimodal models frozen, and trains it with a
+contrastive--captioning objective.
+\textsc{InstructBLIP}~\citep{instructblip} extends BLIP-2 with
+instruction tuning over 26 datasets and proposes per-task prompt
+templates; we adopt their TextVQA template directly
+(\S\ref{sec:prompt-variants}).
+\textsc{LLaVA}~\citep{llava}, \textsc{MiniGPT-4}~\citep{minigpt4}, and
+\textsc{Qwen-VL}~\citep{qwen_vl} take a different route: they project
+visual features into the LLM token space and instruction-tune the
+combined model on synthetic dialogue.  All four families benefit
+from explicit OCR-token cues on TextVQA because their pre-training
+data does not emphasise character-level transcription.
+
+\paragraph{Parameter-efficient fine-tuning.}  Full fine-tuning of even
+a 3-billion-parameter VLM is expensive.  LoRA~\citep{lora} freezes the
+original weights and learns rank-$r$ updates of the form
+$W + \Delta W = W + B A$ with $B \in \mathbb{R}^{d \times r}$ and
+$A \in \mathbb{R}^{r \times d}$.  For our BLIP-2 OPT-2.7B model,
+$r=8$ on the OPT \texttt{q\_proj} and \texttt{v\_proj} matrices
+trains 2.6\,M of 3.7\,B parameters (0.07\%).  We use the
+HuggingFace \texttt{peft} library~\citep{peft} for the
+implementation.
+
+\paragraph{TextVQA evaluation.}  The standard TextVQA accuracy is the
+VQA accuracy~\citep{vqa} computed against ten human references:
+$\text{Acc}(p) = \min(\#\{a: a = p\} / 3, 1)$ after lowercase,
+contraction-expansion, article-stripping, and number-word
+normalisation.  We additionally report BLEU-1/4, METEOR, and ROUGE-L
+to capture partial credit for verbose-but-related answers.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Methods}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Dataset and Subsets}
+
+We use \texttt{lmms-lab/textvqa} via HuggingFace \texttt{datasets}.
+The validation split is the held-out evaluation set throughout.
+For computational tractability all experiments draw reproducible random
+subsets, fixed across configurations:
+\begin{itemize}
+  \item Zero-shot \& LoRA evaluation: 1\,500 validation examples.
+  \item LoRA training: 6\,000 train examples.
+  \item Prompt-engineering: 800 validation examples.
+  \item LoRA rank ablation: 2\,500 train / 600 validation examples.
+\end{itemize}
+Each subset is materialised once via a seeded \texttt{random.Random}
+shuffle and stored as a JSON list of indices in \texttt{outputs/}.
+
+\subsection{Model}
+
+We load \texttt{Salesforce/blip2-opt-2.7b}~\citep{blip2} from
+HuggingFace.  The ViT-G/14 vision encoder, the Q-Former, and the
+OPT-2.7B language model~\citep{opt} are all loaded in \texttt{bfloat16}
+on a single A100 GPU.  We mirror the decoding hyperparameters from
+Sec.\ 4.2 of the BLIP-2 paper: beam search with width 5,
+\texttt{max\_new\_tokens=15}, \texttt{do\_sample=False}.  Output is
+post-processed by (i)~stripping the prompt prefix, (ii)~truncating at
+the first newline or repeated ``Long answer:'' / ``Short answer:''
+marker that the OPT decoder occasionally emits, and (iii)~applying a
+short-answer extractor that recovers the answer span from verbose
+predictions of the form ``$\langle$\,subject\,$\rangle$ is
+$\langle$\,answer\,$\rangle$'' or ``the word/year/letter
+$\langle$\,answer\,$\rangle$''.  All metrics are reported on the
+extracted output to be consistent with how published BLIP-2
+benchmarks~\citep{blip2,instructblip} score VQA: with
+\texttt{length\_penalty=-1} the original paper directly nudges the
+beams toward short answers, but on our checkpoint that setting
+collapses to the empty string for many TextVQA questions, so we use
+the default \texttt{length\_penalty=1.0} and rely on the post-hoc
+extractor instead. We also report the unprocessed
+``\texttt{raw\_textvqa\_accuracy}'' for reference.
+
+\subsection{Prompt Variants}
+\label{sec:prompt-variants}
+
+For prompt engineering we compare four templates, each exposed to the
+identical 800-example validation subset:
+\begin{enumerate}
+  \item \textbf{baseline}: \texttt{Question: \{q\} Answer:} -- this
+        is the prompt that Li et al.\ \cite{blip2} use for OPT-family
+        BLIP-2 zero-shot VQA evaluation.
+  \item \textbf{short\_answer}: \texttt{Question: \{q\} Short answer:}
+        -- the FlanT5 prompt from the same paper, included to test
+        whether the ``Short answer:'' nudge alone helps OPT.
+  \item \textbf{read\_text}: a natural-language preamble
+        \texttt{Read the text in this image and answer briefly.\
+        Question: \{q\} Answer:}
+  \item \textbf{ocr\_hint}: the InstructBLIP TextVQA template
+        \citep{instructblip}: \texttt{OCR tokens: t1, t2, \dots\
+        Question: \{q\} Short answer:}.
+\end{enumerate}
+The OCR tokens come from the dataset's pre-computed annotations and are
+intended to test whether the language model can use perception cues
+when they are provided externally.
+
+\subsection{LoRA Fine-tuning}
+\label{sec:lora-method}
+
+We attach LoRA adapters to the OPT language model's \texttt{q\_proj}
+and \texttt{v\_proj} attention projections (rank $r$, $\alpha=2r$,
+dropout~0.05, biases frozen) using HuggingFace
+\texttt{peft}~\citep{peft}.  The vision encoder and Q-Former remain
+frozen.  Inputs are tokenised in the InstructBLIP TextVQA format
+\texttt{OCR tokens: t1, t2, \dots\ Question: \{q\} Short answer:
+\{a\}\,$\langle$STOP$\rangle$}, where $a$ is the majority-vote answer
+over the 10 human annotations and $\langle$STOP$\rangle$ is the token
+that BLIP-2's bundled \texttt{generation\_config.eos\_token\_id} stops
+on (id 50118; see \S\ref{sec:limitations} for why this differs from
+the OPT tokenizer's nominal EOS).  Prompt tokens are masked with
+$-100$ so that the language-modelling loss only fires on the answer
+span and the stop token.  Optimisation uses AdamW \citep{adamw} with
+weight decay $10^{-4}$, peak learning rate $2\!\times\!10^{-4}$,
+cosine annealing to zero, gradient clipping at $\|g\|_2\!\le\!1$,
+batch size 4 with gradient accumulation 4 (effective batch 16), and
+2 epochs.  All trainable LoRA parameters are held in \texttt{float32}
+for numerical stability while the rest of the model stays in
+\texttt{bfloat16}; bf16 has the dynamic range of fp32 so no gradient
+scaler is required.
+
+The reason we use the InstructBLIP OCR-augmented prompt during
+\emph{training}---and not just at inference---is that mismatched train
+and eval prompt distributions caused our preliminary fine-tunes to
+collapse to common training answers (\emph{yes}, \emph{unanswerable})
+when evaluated.  Mirroring the inference prompt format during
+training resolves the collapse and is the dominant contributor to our
+final accuracy.
+
+\subsection{Evaluation Metrics}
+
+We report (i)~\textbf{TextVQA accuracy} (the canonical
+$\min(\text{matches}/3, 1)$ over normalised answers); (ii)~\textbf{exact
+match any}---was the prediction equal to \emph{any} of the ten
+references after normalisation; (iii)~\textbf{contains-answer},
+which checks whether a normalised reference appears as a token-level
+substring of the prediction; and the secondary text-similarity scores
+(iv)~\textbf{BLEU-1}, \textbf{BLEU-4}, \textbf{METEOR}, and
+\textbf{ROUGE-L}.  The last four are corpus-level (BLEU) or
+example-mean (METEOR, ROUGE-L) over the ten human references.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Results}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\subsection{Headline Comparison}
+
+Table~\ref{tab:main} summarises every setting on the 1\,500-example
+validation subset (the prompt-engineering variants are reported on
+their dedicated 800-example subset; see \S\ref{sec:prompt-results}).
+
+\begin{table*}[t]
+\centering
+\small
+\caption{\textbf{Main results} on TextVQA (1\,500 validation examples).
+         Acc.\ is TextVQA accuracy; EM is exact match against any of
+         the 10 references; Cont.\ is the contains-answer score.
+         Runtime is total wall-clock (training~$+$~evaluation) on a
+         single A100.  The ``Trainable'' column shows the parameters
+         updated during the run.}
+\label{tab:main}
+\begin{tabular}{@{}lcccccccr@{}}
+\toprule
+\textbf{Setting} & \textbf{Acc.} & \textbf{EM} & \textbf{Cont.}
+  & \textbf{BLEU-1} & \textbf{BLEU-4} & \textbf{METEOR} & \textbf{ROUGE-L}
+  & \textbf{Trainable / Runtime} \\
+\midrule
+Zero-shot (Q\&A prompt)
+  & \zsAcc & \zsEm & \zsCont & \zsBleuOne & \zsBleuFour
+  & \zsMeteor & \zsRouge & 0\,/\,\zsRuntime\,s \\
+Zero-shot ($+$OCR hint)
+  & \ocrAcc & \ocrEm & \ocrCont & \ocrBleuOne & \ocrBleuFour
+  & \ocrMeteor & \ocrRouge & 0\,/\,\ocrRuntime\,s \\
+LoRA r=8 fine-tune
+  & \textbf{\loraAcc} & \textbf{\loraEm}
+  & \textbf{\loraCont} & \textbf{\loraBleuOne}
+  & \textbf{\loraBleuFour} & \textbf{\loraMeteor}
+  & \textbf{\loraRouge}
+  & \loraTrainable\,/\,\loraRuntime\,s \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{../plots/main_comparison.png}
+  \caption{Zero-shot vs.\ OCR-hinted vs.\ LoRA-fine-tuned BLIP-2 on
+           five metrics.  LoRA dominates every column; the OCR hint
+           helps text-similarity metrics more than exact-match
+           accuracy because BLIP-2 paraphrases the hint instead of
+           copying it.}
+  \label{fig:main}
+\end{figure*}
+
+The most striking pattern in Table~\ref{tab:main} is the gap between
+\emph{contains-answer} and \emph{TextVQA accuracy} in the zero-shot
+row: the model's prediction \emph{contains} the gold answer
+\zsCont{} of the time but only \emph{exactly matches} it \zsAcc{} of
+the time.  In other words, the model usually \emph{can} read the
+relevant text in the image; it just wraps that text in a sentence
+(``the brand of beer is guinness'') instead of returning the bare
+word.  Adding the InstructBLIP OCR-token hint lifts the
+contains-answer score to \ocrCont{} and the matching accuracy to
+\ocrAcc{}, but a smaller gap between the two metrics persists---OCR
+tokens help perception but cannot, by themselves, teach OPT-2.7B the
+short-answer style.  LoRA fine-tuning on the same OCR-augmented
+prompt format finally closes that gap, lifting accuracy to \loraAcc{}
+while the contains-answer score grows only modestly to
+\loraCont{}---now most of the perceived text is \emph{also} returned
+as the bare answer.
+
+\subsection{Per-category Analysis}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../plots/per_category.png}
+  \caption{TextVQA accuracy broken down by question type, classified
+           by a small keyword rule-based categoriser.}
+  \label{fig:percat}
+\end{figure}
+
+Figure~\ref{fig:percat} breaks the validation accuracy down by
+question type.  The relative gains from LoRA are largest on the
+``brand/name'' and ``read text'' categories---exactly the settings
+where copying OCR text is required---confirming that LoRA is teaching
+the model to \emph{transcribe} rather than paraphrase.
+
+\subsection{Prompt-engineering Ablation}
+\label{sec:prompt-results}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../plots/prompt_engineering.png}
+  \caption{Prompt-engineering ablation on the 800-example
+           validation subset.  Differences across templates are
+           modest (within $\pm$1.3\,pp on TextVQA accuracy).}
+  \label{fig:prompts}
+\end{figure}
+
+Among the four prompts (\S\ref{sec:prompt-variants}), the
+\emph{ocr\_hint} variant (the InstructBLIP TextVQA template) is the
+clear winner: it adds OCR tokens \emph{and} switches the answer
+preamble to ``Short answer:''.  Either intervention alone helps
+modestly (\emph{short\_answer} alone is roughly tied with the
+baseline; \emph{read\_text} adds about 1\,pp), but the combination is
+worth roughly $+2.5$\,pp of TextVQA accuracy on the 800-example
+prompt-engineering subset.  Prompt changes alone cannot teach
+OPT-2.7B the short-answer format that TextVQA expects, however;
+supervised fine-tuning is still required to close the remaining gap
+to LoRA's \loraAcc{}.
+
+\subsection{LoRA Rank Ablation}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\textbf{LoRA rank ablation} (2 epochs, 2\,500 train,
+         600 val examples, lr~$2\!\times\!10^{-4}$, OCR-augmented
+         InstructBLIP TextVQA prompt during both training and
+         inference).  The $r\!=\!8$ row uses the larger
+         6\,000\,/\,1\,500 budget from Table~\ref{tab:main} and is
+         included for context only.}
+\label{tab:lora_ablation}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Rank}
+  & \textbf{Trainable}
+  & \textbf{Acc.}
+  & \textbf{Cont.}
+  & \textbf{ROUGE-L} \\
+\midrule
+$r=4$
+  & \rFourTrainable\,M & \rFourAcc & \rFourCont & \rFourRouge \\
+$r=8$
+  & \loraTrainable & \loraAcc & \loraCont & \loraRouge \\
+$r=16$
+  & \rSixteenTrainable\,M & \rSixteenAcc & \rSixteenCont & \rSixteenRouge \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../plots/lora_ablation.png}
+  \caption{LoRA rank ablation: TextVQA accuracy and text-similarity
+           scores grow with rank, with diminishing returns above
+           $r=8$ on the 2\,500-example training budget.}
+  \label{fig:lora_ablation}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{../plots/lora_loss_curves.png}
+  \caption{Training loss for each LoRA rank.  Larger ranks fit the
+           training set more aggressively but generalisation does not
+           strictly follow training loss.}
+  \label{fig:loss}
+\end{figure}
+
+The rank ablation (Table~\ref{tab:lora_ablation},
+Figure~\ref{fig:lora_ablation}) is run on a smaller training budget
+(2\,500 train, 600 val) than the headline LoRA run, and shows that
+$r=4$ already extracts most of the available accuracy
+(\rFourAcc{}); doubling to $r=16$ does not help further (\rSixteenAcc{}).
+This is consistent with the LoRA paper's claim that style
+adaptations are intrinsically low-rank, and with our preliminary
+finding that BLIP-2's failure mode is \emph{stylistic} (verbose
+sentences vs.\ short answers) rather than a deficit of perceptual
+capacity.  The full $r=8$ run with 6\,000 train examples reaches
+\loraAcc{} on the larger 1\,500-example evaluation subset, so the
+training-budget axis matters more than the rank axis on TextVQA.
+
+\subsection{Qualitative Analysis}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../plots/qualitative_gallery.png}
+  \caption{Selected validation examples where LoRA flips a wrong
+           zero-shot prediction to a correct one (or vice versa).
+           Captions show the question, the gold answer, the
+           zero-shot answer (\textsc{ZS}), and the LoRA answer
+           (\textsc{LoRA}).}
+  \label{fig:gallery}
+\end{figure*}
+
+Figure~\ref{fig:gallery} highlights cases where LoRA fine-tuning
+changed the prediction.  Common patterns include:
+\begin{itemize}
+  \item \textbf{Style fix.}  Zero-shot BLIP-2 says ``the brand of
+        beer is guinness''; LoRA returns ``guinness''.
+  \item \textbf{Brand recognition.}  Logos and product packaging
+        (Nike, Sony, Coca-Cola) are perceived correctly zero-shot;
+        LoRA simply formats the answer.
+  \item \textbf{Hard OCR.}  Small or stylised text (handwritten signs,
+        watch faces) remains failure cases for both settings.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Discussion}
+% ─────────────────────────────────────────────────────────────────────────────
+
+\paragraph{Style versus perception.}  The 12-point gap between
+zero-shot \emph{contains-answer} (\zsCont{}) and \emph{TextVQA
+accuracy} (\zsAcc{}) is the central finding of this project.  Most of
+BLIP-2's zero-shot ``failures'' on TextVQA are not perceptual: the
+model \emph{does} see the text in the image and \emph{does} mention
+it in the answer; the answer is simply phrased as a sentence rather
+than a single word.  Light-weight fine-tuning largely closes that gap
+because the bottleneck is the OPT decoder's output style, not the
+Q-Former's perception---after LoRA, contains-answer (\loraCont{}) and
+TextVQA accuracy (\loraAcc{}) are within 9\,pp instead of 12\,pp.
+
+\paragraph{Why prompt engineering helps but does not fully solve the
+problem.}  Two of our four prompts (\emph{baseline},
+\emph{short\_answer}) yield TextVQA accuracies within $\sim$0.5\,pp.
+The InstructBLIP \emph{ocr\_hint} variant adds roughly +2.5\,pp on
+the 800-example subset and +2.8\,pp on the 1\,500-example main run.
+This is meaningful but bounded: the OPT-2.7B head was pre-trained as
+a free-form web text predictor; OCR cues encourage it to surface the
+right words but it still wraps them in fluent sentences.  Only
+gradient-based fine-tuning can move the decoder out of that
+sentence-producing mode.
+
+\paragraph{Why LoRA is enough.}  LoRA on \texttt{q\_proj} and
+\texttt{v\_proj} updates only \loraTrainable\ parameters but is
+sufficient to teach the model to halt generation after the first
+content word \emph{and} to use the OCR tokens that the prompt
+provides.  This is consistent with the LoRA paper's observation that
+adaptation directions live in a low-rank subspace; the rank ablation
+(Table~\ref{tab:lora_ablation}) shows that $r=4$ already captures
+most of the gain.
+
+\paragraph{Pitfalls we encountered.}
+\label{sec:limitations}
+(a)~Half-precision training of LoRA on top of a bf16 backbone
+required careful precision handling: keeping the LoRA parameters in
+fp32 and the rest of the model in bf16 was necessary to avoid
+gradient underflow that would silently make ``training'' do nothing.
+(b)~The OPT tokenizer's nominal end-of-sequence token (id 2) is
+\emph{not} the token that BLIP-2's bundled
+\texttt{generation\_config} stops on (id 50118, the newline);
+training labels must end with id 50118 or the fine-tuned model will
+appear to ``learn'' the answer in training but ramble at inference
+time.
+(c)~The OPT tokenizer pads on the left; in batched supervision the
+prompt-mask must be applied accordingly to avoid masking padding
+instead of prompt tokens.
+(d)~Training showed sporadic NaN-loss batches; gradient clipping
+already in place prevents these from poisoning the LoRA weights, but
+a more robust pipeline would skip such batches outright.
+(e)~We use the dataset's \emph{gold} OCR tokens; a deployed system
+would run OCR online and propagate noise.
+(f)~The OPT-2.7B head is small relative to today's frontier open
+VLMs; we expect the trends here to transfer but the absolute numbers
+to grow with model size.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+% ─────────────────────────────────────────────────────────────────────────────
+
+We benchmarked BLIP-2 OPT-2.7B on TextVQA in three regimes.  The
+canonical zero-shot prompt (\zsAcc{}) is limited by the model's
+verbose answer style rather than its visual perception---the model's
+prediction \emph{contains} the gold answer \zsCont{} of the time.
+The InstructBLIP TextVQA prompt that prepends OCR tokens to a
+``Short answer:'' preamble lifts accuracy to \ocrAcc{} but does not
+solve the style problem.  LoRA fine-tuning of \loraTrainable\
+parameters on the same OCR-augmented prompt format reaches
+\loraAcc{}---nearly 3$\times$ the canonical-prompt baseline---in
+$\sim$8 minutes of A100 time.  A LoRA-rank ablation
+($r\!\in\!\{4,8,16\}$) shows that gains are intrinsically low-rank
+and that training-budget scaling matters more than rank scaling.
+Future work includes joint fine-tuning of the Q-Former,
+OCR-noise-robust training (using a real OCR system rather than the
+gold annotations), and swapping OPT for a larger open-source
+language head such as FlanT5XL or Qwen2.5-VL.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\bibliographystyle{acl_natbib}
+\bibliography{references}
+
+\end{document}

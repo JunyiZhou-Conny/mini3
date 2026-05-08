@@ -1,0 +1,65 @@
+{
+  "n": 800,
+  "textvqa_accuracy": 0.07458333333333333,
+  "exact_match_any": 0.08,
+  "contains_answer": 0.15875,
+  "raw_textvqa_accuracy": 0.03125,
+  "raw_exact_match_any": 0.03375,
+  "raw_contains_answer": 0.20625,
+  "by_category": {
+    "which": {
+      "n": 19,
+      "acc": 0.14035087719298245,
+      "contains": 0.2631578947368421
+    },
+    "yes/no": {
+      "n": 272,
+      "acc": 0.06740196078431372,
+      "contains": 0.15808823529411764
+    },
+    "other": {
+      "n": 232,
+      "acc": 0.04310344827586207,
+      "contains": 0.15086206896551724
+    },
+    "brand/name": {
+      "n": 112,
+      "acc": 0.19642857142857142,
+      "contains": 0.2767857142857143
+    },
+    "where": {
+      "n": 18,
+      "acc": 0.0,
+      "contains": 0.1111111111111111
+    },
+    "color": {
+      "n": 9,
+      "acc": 0.1111111111111111,
+      "contains": 0.1111111111111111
+    },
+    "number/digits": {
+      "n": 84,
+      "acc": 0.04365079365079365,
+      "contains": 0.09523809523809523
+    },
+    "what time": {
+      "n": 13,
+      "acc": 0.0,
+      "contains": 0.0
+    },
+    "read text": {
+      "n": 41,
+      "acc": 0.04878048780487805,
+      "contains": 0.04878048780487805
+    }
+  },
+  "bleu1": 0.17426273458445038,
+  "bleu4": 0.058018383825047516,
+  "meteor": 0.11650528321810279,
+  "rougeL": 0.16617200854700853,
+  "model_id": "Salesforce/blip2-opt-2.7b",
+  "subset": "prompt_eng_val",
+  "prompt_template": "Read the text in this image and answer briefly. Question: {q} Answer:",
+  "ocr_hint": false,
+  "runtime_s": 45.82879424095154
+}

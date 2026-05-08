@@ -1,0 +1,30 @@
+__pycache__/
+*.pyc
+*.pth
+*.bin
+*.safetensors
+hf_cache/
+.ipynb_checkpoints/
+
+# LaTeX build artefacts
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Local logs / scratch
+outputs/run_all*.log
+outputs/run_lora*.log
+outputs/*.json.bak
+outputs/checkpoints/
+
+# Assignment handout (not authored by us)
+Final Project-2.pdf
+
+# macOS / editor
+.DS_Store
+*.swp

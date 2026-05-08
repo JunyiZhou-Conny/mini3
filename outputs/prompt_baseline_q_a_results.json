@@ -1,0 +1,65 @@
+{
+  "n": 800,
+  "textvqa_accuracy": 0.065,
+  "exact_match_any": 0.07,
+  "contains_answer": 0.16,
+  "raw_textvqa_accuracy": 0.03125,
+  "raw_exact_match_any": 0.03375,
+  "raw_contains_answer": 0.21875,
+  "by_category": {
+    "which": {
+      "n": 19,
+      "acc": 0.08771929824561403,
+      "contains": 0.2631578947368421
+    },
+    "yes/no": {
+      "n": 272,
+      "acc": 0.06004901960784313,
+      "contains": 0.16911764705882354
+    },
+    "other": {
+      "n": 232,
+      "acc": 0.04741379310344827,
+      "contains": 0.15948275862068967
+    },
+    "brand/name": {
+      "n": 112,
+      "acc": 0.15178571428571427,
+      "contains": 0.25
+    },
+    "where": {
+      "n": 18,
+      "acc": 0.0,
+      "contains": 0.05555555555555555
+    },
+    "color": {
+      "n": 9,
+      "acc": 0.0,
+      "contains": 0.0
+    },
+    "number/digits": {
+      "n": 84,
+      "acc": 0.01984126984126984,
+      "contains": 0.047619047619047616
+    },
+    "what time": {
+      "n": 13,
+      "acc": 0.0,
+      "contains": 0.0
+    },
+    "read text": {
+      "n": 41,
+      "acc": 0.1056910569105691,
+      "contains": 0.17073170731707318
+    }
+  },
+  "bleu1": 0.16472034419176398,
+  "bleu4": 0.05053549806996435,
+  "meteor": 0.11681146129649736,
+  "rougeL": 0.1581466658341658,
+  "model_id": "Salesforce/blip2-opt-2.7b",
+  "subset": "prompt_eng_val",
+  "prompt_template": "Question: {q} Answer:",
+  "ocr_hint": false,
+  "runtime_s": 43.52322483062744
+}
